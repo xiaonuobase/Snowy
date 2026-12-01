@@ -119,8 +119,17 @@
 		}
 	})
 
+	// 在光标处插入文本，有选区时替换选区
+	const insertText = (text) => {
+		if (editor) {
+			editor.replaceSelection(text)
+			editor.focus()
+		}
+	}
+
 	defineExpose({
-		refresh
+		refresh,
+		insertText
 	})
 </script>
 
