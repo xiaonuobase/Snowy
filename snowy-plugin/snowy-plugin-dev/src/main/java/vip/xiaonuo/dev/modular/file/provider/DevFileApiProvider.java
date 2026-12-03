@@ -31,6 +31,7 @@ import vip.xiaonuo.dev.modular.file.util.*;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.List;
 import java.util.Optional;
 
@@ -220,5 +221,87 @@ public class DevFileApiProvider implements DevFileApi {
         // 目标引擎为空时取系统配置的默认引擎，与流式存储口径一致
         String engine = ObjectUtil.isNotEmpty(targetEngine) ? targetEngine : devConfigApi.getValueByKey(SNOWY_SYS_DEFAULT_FILE_ENGINE_KEY);
         return devFileService.registerSharedFile(sourceFileId, engine, fileName, sizeBytes);
+    }
+
+    @Override
+    public boolean isFileEncrypted(String fileId) {
+        if (StrUtil.isBlank(fileId)) {
+            return false;
+        }
+        JSONObject fileInfo = getFileInfoById(fileId);
+        // 只有RUSTFS能按对象头确认服务端加密，其他引擎一律按未加密如实标注
+        if (!DevFileEngineTypeEnum.RUSTFS.getValue().equals(fileInfo.getStr("engine")) || StrUtil.isBlank(fileInfo.getStr("fileKey"))) {
+            return false;
+        }
+        return StrUtil.isNotBlank(DevFileRustFsUtil.getServerSideEncryption(fileInfo.getStr("bucket"), fileInfo.getStr("fileKey")));
+    }
+
+    @Override
+    public byte[] readFileHead(String engine, String bucket, String fileKey, int maxBytes) {
+        return devFileService.readFileHead(engine, bucket, fileKey, maxBytes);
+    }
+
+    @Override
+    public void generateThumbnail(String fileId, String imageFormat) {
+        devFileService.generateThumbnail(fileId, imageFormat);
+    }
+
+    @Override
+    public JSONObject initMultipartUpload(String engine, String fileName) {
+        // 引擎为空时取系统配置的默认引擎，与流式存储口径一致
+        String targetEngine = ObjectUtil.isNotEmpty(engine) ? engine : devConfigApi.getValueByKey(SNOWY_SYS_DEFAULT_FILE_ENGINE_KEY);
+        return devFileService.initMultipartUpload(targetEngine, fileName);
+    }
+
+    @Override
+    public String uploadMultipartPart(String engine, String bucket, String fileKey, String uploadId, int partNumber,
+                                      InputStream inputStream, long size) {
+        return devFileService.uploadMultipartPart(engine, bucket, fileKey, uploadId, partNumber, inputStream, size);
+    }
+
+    @Override
+    public String completeMultipartUploadReturnId(String engine, String bucket, String fileKey, String uploadId, int partTotal,
+                                                  String fileName, Long sizeBytes) {
+        return devFileService.completeMultipartUpload(engine, bucket, fileKey, uploadId, partTotal, fileName, sizeBytes);
+    }
+
+    @Override
+    public void abortMultipartUpload(String engine, String bucket, String fileKey, String uploadId) {
+        devFileService.abortMultipartUpload(engine, bucket, fileKey, uploadId);
+    }
+
+    @Override
+    public JSONObject getObjectLockInfo(String engine, String bucket) {
+        return devFileService.getObjectLockInfo(engine, bucket);
+    }
+
+    @Override
+    public int setObjectLegalHold(String engine, String bucket, String fileKey, boolean on) {
+        return devFileService.setObjectLegalHold(engine, bucket, fileKey, on);
+    }
+
+    @Override
+    public int setObjectRetention(String engine, String bucket, String fileKey, Date retainUntil) {
+        return devFileService.setObjectRetention(engine, bucket, fileKey, retainUntil);
+    }
+
+    @Override
+    public int deleteAbsoluteAllVersionsById(String id, boolean bypassGovernance) {
+        return devFileService.deleteAbsoluteAllVersions(id, bypassGovernance);
+    }
+
+    @Override
+    public JSONObject getFileInfoByIdIncludeDeleted(String id) {
+        return Optional.ofNullable(devFileService.getByIdIncludeDeleted(id)).map(JSONUtil::parseObj).orElse(new JSONObject());
+    }
+
+    @Override
+    public void storageRustFsFile(String bucket, String key, byte[] bytes) {
+        DevFileRustFsUtil.storageFile(bucket, key, bytes);
+    }
+
+    @Override
+    public int deleteRustFsByPrefix(String bucket, String prefix) {
+        return DevFileRustFsUtil.deleteByPrefix(bucket, prefix);
     }
 }

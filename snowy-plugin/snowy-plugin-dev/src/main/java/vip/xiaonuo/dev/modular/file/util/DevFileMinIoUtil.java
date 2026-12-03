@@ -24,6 +24,7 @@ import cn.hutool.json.JSONUtil;
 import io.minio.*;
 import io.minio.errors.ErrorResponseException;
 import io.minio.http.Method;
+import io.minio.messages.*;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.web.multipart.MultipartFile;
@@ -33,6 +34,12 @@ import vip.xiaonuo.dev.modular.file.enums.DevFileBucketAuthEnum;
 
 import javax.activation.MimetypesFileTypeMap;
 import java.io.*;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.ZonedDateTime;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.List;
 
 /**
  * MINIO文件工具类
@@ -533,6 +540,219 @@ public class DevFileMinIoUtil {
             client.removeObject(removeObjectArgs);
         } catch (Exception e) {
             throw new CommonException(e.getMessage());
+        }
+    }
+
+    /**
+     * 查询存储桶的对象锁与版本控制，返回bucket、versioning（ENABLED/SUSPENDED/OFF）、lockEnabled及默认保留规则，连不上存储时报错
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static JSONObject getBucketObjectLock(String bucketName) {
+        initClient();
+        String bucket = ObjectUtil.isEmpty(bucketName) ? defaultBucketName : bucketName;
+        JSONObject result = JSONUtil.createObj().set("bucket", bucket).set("versioning", getBucketVersioning(bucket));
+        try {
+            ObjectLockConfiguration config = client.getObjectLockConfiguration(GetObjectLockConfigurationArgs.builder().bucket(bucket).build());
+            result.set("lockEnabled", true);
+            if (config != null && config.mode() != null && config.duration() != null) {
+                result.set("defaultMode", config.mode().name()).set(RetentionDurationUnit.YEARS.equals(config.duration().unit())
+                        ? "defaultYears" : "defaultDays", config.duration().duration());
+            }
+        } catch (ErrorResponseException e) {
+            // 桶未开启对象锁时服务端返回ObjectLockConfigurationNotFoundError
+            result.set("lockEnabled", false).set("lockError", e.errorResponse().code());
+        } catch (Exception e) {
+            throw new CommonException("查询MINIO桶对象锁配置失败：{}", e.getMessage());
+        }
+        return result;
+    }
+
+    /**
+     * 查询存储桶版本控制状态：ENABLED、SUSPENDED，从未开启为OFF
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    private static String getBucketVersioning(String bucketName) {
+        try {
+            VersioningConfiguration config = client.getBucketVersioning(GetBucketVersioningArgs.builder().bucket(bucketName).build());
+            return config == null || config.status() == null ? "OFF" : config.status().name();
+        } catch (Exception e) {
+            throw new CommonException("查询MINIO桶版本控制失败：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 列出与键完全相同的全部版本与删除标记，删除标记的versionId前加“#”区分
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static List<String> listKeyVersions(String bucketName, String key) {
+        initClient();
+        List<String> versionList = new ArrayList<>();
+        try {
+            for (Result<Item> itemResult : client.listObjects(ListObjectsArgs.builder().bucket(bucketName).prefix(key)
+                    .includeVersions(true).recursive(true).build())) {
+                Item item = itemResult.get();
+                if (key.equals(item.objectName())) {
+                    versionList.add(item.isDeleteMarker() ? "#" + item.versionId() : item.versionId());
+                }
+            }
+            return versionList;
+        } catch (Exception e) {
+            throw new CommonException("列出MINIO对象版本失败：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 给对象全部版本设置或解除法律保留，桶须已开启对象锁，返回处理的版本数，对象不存在返回0
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static int setLegalHold(String bucketName, String key, boolean on) {
+        int count = 0;
+        for (String versionId : listKeyVersions(bucketName, key)) {
+            if (versionId.startsWith("#")) {
+                continue;
+            }
+            try {
+                if (on) {
+                    client.enableObjectLegalHold(EnableObjectLegalHoldArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+                } else {
+                    client.disableObjectLegalHold(DisableObjectLegalHoldArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+                }
+            } catch (Exception e) {
+                throw new CommonException("{}MINIO对象法律保留失败（版本{}）：{}", on ? "设置" : "解除", versionId, e.getMessage());
+            }
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * 查询对象某个版本的保留期，返回mode与retainUntil（毫秒），没有保留期返回null
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static JSONObject getRetention(String bucketName, String key, String versionId) {
+        initClient();
+        try {
+            Retention retention = client.getObjectRetention(GetObjectRetentionArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+            if (retention == null || retention.retainUntilDate() == null || retention.mode() == null) {
+                return null;
+            }
+            return JSONUtil.createObj().set("mode", retention.mode().name()).set("retainUntil", retention.retainUntilDate().toInstant().toEpochMilli());
+        } catch (ErrorResponseException e) {
+            if (e.response() != null && e.response().code() == 404) {
+                return null;
+            }
+            throw new CommonException("查询MINIO对象保留期失败：{}", e.getMessage());
+        } catch (Exception e) {
+            throw new CommonException("查询MINIO对象保留期失败：{}", e.getMessage());
+        }
+    }
+
+    /**
+     * 按GOVERNANCE模式把对象全部版本的保留期设为指定时间（为空则清除），带绕过请求头以便缩短，已一致或已过期的跳过，返回改动的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static int setGovernanceRetention(String bucketName, String key, Date retainUntil) {
+        long now = System.currentTimeMillis();
+        Instant target = retainUntil == null ? null : Instant.ofEpochSecond(retainUntil.getTime() / 1000);
+        int count = 0;
+        for (String versionId : listKeyVersions(bucketName, key)) {
+            if (versionId.startsWith("#")) {
+                continue;
+            }
+            JSONObject current = getRetention(bucketName, key, versionId);
+            Long currentUntil = current == null ? null : current.getLong("retainUntil");
+            boolean currentActive = currentUntil != null && currentUntil > now;
+            if (currentActive && RetentionMode.COMPLIANCE.name().equals(current.getStr("mode"))) {
+                // COMPLIANCE保留期谁都改不了，原样保留
+                log.warn("MINIO对象{}版本{}已是COMPLIANCE保留期，跳过", key, versionId);
+                continue;
+            }
+            if (target == null ? !currentActive : (currentActive && currentUntil == target.toEpochMilli())) {
+                continue;
+            }
+            Retention retention = target == null ? new Retention() : new Retention(RetentionMode.GOVERNANCE, ZonedDateTime.ofInstant(target, ZoneOffset.UTC));
+            try {
+                client.setObjectRetention(SetObjectRetentionArgs.builder().bucket(bucketName).object(key).versionId(versionId)
+                        .config(retention).bypassGovernanceMode(true).build());
+            } catch (Exception e) {
+                throw new CommonException("{}MINIO对象保留期失败（版本{}）：{}", target == null ? "清除" : "设置", versionId, e.getMessage());
+            }
+            count++;
+        }
+        return count;
+    }
+
+    /**
+     * 彻底删除对象：开过版本控制的桶逐个删除全部版本与删除标记（法律保留中的先解除），删完核对无残留，返回删除的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    public static int deleteAllVersions(String bucketName, String key, boolean bypassGovernance) {
+        initClient();
+        if ("OFF".equals(getBucketVersioning(bucketName))) {
+            // 没开过版本控制的桶只有一个版本，普通删除即彻底删除
+            boolean exists = !listKeyVersions(bucketName, key).isEmpty();
+            deleteFile(bucketName, key);
+            return exists ? 1 : 0;
+        }
+        int count = 0;
+        for (String version : listKeyVersions(bucketName, key)) {
+            String versionId = StrUtil.removePrefix(version, "#");
+            RemoveObjectArgs removeObjectArgs = RemoveObjectArgs.builder().bucket(bucketName).object(key).versionId(versionId)
+                    .bypassGovernanceMode(bypassGovernance).build();
+            try {
+                client.removeObject(removeObjectArgs);
+            } catch (Exception e) {
+                // 被拒时看是否法律保留，是则解除后重删；保留期内（未带绕过或COMPLIANCE）的照实报错
+                if (version.startsWith("#") || !isLegalHoldOn(bucketName, key, versionId)) {
+                    throw new CommonException("删除MINIO对象版本{}失败：{}", versionId, e.getMessage());
+                }
+                try {
+                    client.disableObjectLegalHold(DisableObjectLegalHoldArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+                    client.removeObject(removeObjectArgs);
+                } catch (Exception retryError) {
+                    // 仍删不掉（如还在保留期内）时把法律保留加回去，不留下被削弱的对象
+                    try {
+                        client.enableObjectLegalHold(EnableObjectLegalHoldArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+                    } catch (Exception restoreError) {
+                        log.warn("恢复MINIO对象{}版本{}的法律保留失败：{}", key, versionId, restoreError.getMessage());
+                    }
+                    throw new CommonException("解除法律保留后删除MINIO对象版本{}失败：{}", versionId, retryError.getMessage());
+                }
+            }
+            count++;
+        }
+        int remain = listKeyVersions(bucketName, key).size();
+        if (remain > 0) {
+            throw new CommonException("MINIO对象{}仍有{}个版本未删除", key, remain);
+        }
+        return count;
+    }
+
+    /**
+     * 查询对象某个版本是否处于法律保留，查询失败按未保留处理
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    private static boolean isLegalHoldOn(String bucketName, String key, String versionId) {
+        try {
+            return client.isObjectLegalHoldEnabled(IsObjectLegalHoldEnabledArgs.builder().bucket(bucketName).object(key).versionId(versionId).build());
+        } catch (Exception e) {
+            return false;
         }
     }
 

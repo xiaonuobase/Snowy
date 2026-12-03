@@ -12,20 +12,18 @@
  */
 package vip.xiaonuo.dev.modular.file.service;
 
+import cn.hutool.json.JSONObject;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.baomidou.mybatisplus.extension.service.IService;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.multipart.MultipartFile;
 import vip.xiaonuo.dev.modular.file.entity.DevFile;
-import vip.xiaonuo.dev.modular.file.param.DevFileDownloadParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileIdParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileListParam;
-import vip.xiaonuo.dev.modular.file.param.DevFilePageParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileUrlListParam;
+import vip.xiaonuo.dev.modular.file.param.*;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Date;
 import java.util.List;
 
 /**
@@ -175,6 +173,22 @@ public interface DevFileService extends IService<DevFile> {
     void generateThumbnail(String fileId);
 
     /**
+     * 按指定图片格式补生成缩略图，格式为空时按后缀判断，用于后缀与真实类型不一致的图片
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    void generateThumbnail(String fileId, String imageFormat);
+
+    /**
+     * 根据存储引擎、桶名和文件键读取文件开头最多maxBytes个字节，对象存储按范围读取
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    byte[] readFileHead(String engine, String bucket, String fileKey, int maxBytes);
+
+    /**
      * 新建一条底座文件记录指向源记录的同一存储对象（名称用新的），源对象不在目标引擎或大小不符时返回null
      *
      * @author yubaoshan
@@ -197,4 +211,76 @@ public interface DevFileService extends IService<DevFile> {
      * @date 2026/10/13 23:50
      */
     void writeFileToStream(String engine, String bucket, String fileKey, OutputStream outputStream);
+
+    /**
+     * 按引擎发起原生分片上传，返回engine、bucket、fileKey、uploadId，引擎不支持原生分片时返回null
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    JSONObject initMultipartUpload(String engine, String fileName);
+
+    /**
+     * 按已知长度上传一个原生分片，不关闭输入流，返回分片ETag
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    String uploadMultipartPart(String engine, String bucket, String fileKey, String uploadId, int partNumber, InputStream inputStream, long size);
+
+    /**
+     * 合并原生分片并登记为需鉴权下载的底座文件，返回文件id
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    String completeMultipartUpload(String engine, String bucket, String fileKey, String uploadId, int partTotal, String fileName, Long sizeBytes);
+
+    /**
+     * 中止原生分片上传，上传ID已不存在时忽略
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    void abortMultipartUpload(String engine, String bucket, String fileKey, String uploadId);
+
+    /**
+     * 查询存储桶的对象锁与版本控制，只支持RUSTFS与MINIO，桶为空取默认桶，其他引擎返回supported为false
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    JSONObject getObjectLockInfo(String engine, String bucket);
+
+    /**
+     * 给存储对象全部版本设置或解除法律保留，只支持RUSTFS与MINIO，返回处理的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int setObjectLegalHold(String engine, String bucket, String fileKey, boolean on);
+
+    /**
+     * 按GOVERNANCE模式设置存储对象全部版本的保留期，到期时间为空时清除，只支持RUSTFS与MINIO，返回改动的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int setObjectRetention(String engine, String bucket, String fileKey, Date retainUntil);
+
+    /**
+     * 物理删除底座文件并彻底删除存储对象的全部版本，其他记录仍共用该对象时只删记录，返回删除的对象版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int deleteAbsoluteAllVersions(String id, boolean bypassGovernance);
+
+    /**
+     * 按主键取文件记录（含已逻辑删除的），没有返回null
+     *
+     * @author yubaoshan
+     * @date 2026/10/26 14:00
+     */
+    DevFile getByIdIncludeDeleted(String id);
 }

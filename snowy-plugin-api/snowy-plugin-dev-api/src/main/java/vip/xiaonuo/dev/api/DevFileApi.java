@@ -18,6 +18,7 @@ import org.springframework.web.multipart.MultipartFile;
 
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Date;
 import java.util.List;
 
 /**
@@ -254,4 +255,116 @@ public interface DevFileApi {
      * @date 2026/10/14 16:00
      */
     String registerSharedFileReturnId(String sourceFileId, String targetEngine, String fileName, Long sizeBytes);
+
+    /**
+     * 查询底座文件的存储对象是否已在服务端加密（目前只认RUSTFS的SSE），其他引擎、文件不存在或查询失败返回false
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 10:00
+     */
+    boolean isFileEncrypted(String fileId);
+
+    /**
+     * 按存储引擎、桶名和文件键读取文件开头最多maxBytes个字节，文件不存在时报错
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    byte[] readFileHead(String engine, String bucket, String fileKey, int maxBytes);
+
+    /**
+     * 按指定图片格式为底座文件补生成缩略图，格式为空时按后缀判断
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    void generateThumbnail(String fileId, String imageFormat);
+
+    /**
+     * 按引擎发起原生分片上传（引擎为空用系统默认引擎），返回engine、bucket、fileKey、uploadId，引擎不支持原生分片时返回null
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    JSONObject initMultipartUpload(String engine, String fileName);
+
+    /**
+     * 按已知长度上传一个原生分片，不关闭输入流，返回分片ETag
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    String uploadMultipartPart(String engine, String bucket, String fileKey, String uploadId, int partNumber, InputStream inputStream, long size);
+
+    /**
+     * 按服务端已收到的分片合并对象并登记为底座文件（下载需鉴权），分片不全或合并后大小不符时报错，返回文件id
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    String completeMultipartUploadReturnId(String engine, String bucket, String fileKey, String uploadId, int partTotal, String fileName, Long sizeBytes);
+
+    /**
+     * 中止原生分片上传并丢弃已传分片，上传ID已不存在时忽略
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    void abortMultipartUpload(String engine, String bucket, String fileKey, String uploadId);
+
+    /**
+     * 查询存储桶的对象锁与版本控制（返回supported、lockEnabled、versioning等），只支持RUSTFS与MINIO，桶为空取默认桶
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    JSONObject getObjectLockInfo(String engine, String bucket);
+
+    /**
+     * 给存储对象全部版本设置或解除法律保留，只支持RUSTFS与MINIO，返回处理的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int setObjectLegalHold(String engine, String bucket, String fileKey, boolean on);
+
+    /**
+     * 按GOVERNANCE模式设置存储对象全部版本的保留期，到期时间为空时清除，只支持RUSTFS与MINIO，返回改动的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int setObjectRetention(String engine, String bucket, String fileKey, Date retainUntil);
+
+    /**
+     * 物理删除底座文件并彻底删除存储对象的全部版本（解除法律保留，可带绕过保留期），其他记录共用对象时只删记录，返回删除的版本数
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 22:00
+     */
+    int deleteAbsoluteAllVersionsById(String id, boolean bypassGovernance);
+
+    /**
+     * 通过文件id查询文件详情（含已逻辑删除的），没有返回空对象
+     *
+     * @author yubaoshan
+     * @date 2026/10/26 14:00
+     */
+    JSONObject getFileInfoByIdIncludeDeleted(String id);
+
+    /**
+     * 把字节写入RUSTFS指定桶和键，不登记文件记录
+     *
+     * @author yubaoshan
+     * @date 2026/12/02 21:00
+     */
+    void storageRustFsFile(String bucket, String key, byte[] bytes);
+
+    /**
+     * 按前缀删除RUSTFS对象，返回删除数
+     *
+     * @author yubaoshan
+     * @date 2026/12/02 21:00
+     */
+    int deleteRustFsByPrefix(String bucket, String prefix);
 }

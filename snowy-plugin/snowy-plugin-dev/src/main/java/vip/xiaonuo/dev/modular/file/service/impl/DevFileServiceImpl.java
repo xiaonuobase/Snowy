@@ -19,17 +19,14 @@ import cn.hutool.core.date.DateUtil;
 import cn.hutool.core.img.ImgUtil;
 import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.io.IoUtil;
-import cn.hutool.core.util.BooleanUtil;
-import cn.hutool.core.util.CharsetUtil;
-import cn.hutool.core.util.NumberUtil;
-import cn.hutool.core.util.ObjectUtil;
-import cn.hutool.core.util.StrUtil;
-import cn.hutool.core.util.URLUtil;
+import cn.hutool.core.util.*;
 import cn.hutool.crypto.SecureUtil;
 import cn.hutool.crypto.digest.HMac;
 import cn.hutool.crypto.digest.HmacAlgorithm;
+import cn.hutool.extra.spring.SpringUtil;
 import cn.hutool.http.ContentType;
 import cn.hutool.http.HttpUtil;
+import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
@@ -50,15 +47,12 @@ import vip.xiaonuo.common.pojo.CommonResult;
 import vip.xiaonuo.common.prop.CommonProperties;
 import vip.xiaonuo.common.util.CommonDownloadUtil;
 import vip.xiaonuo.common.util.CommonResponseUtil;
+import vip.xiaonuo.dev.api.DevFileDeleteGuardApi;
 import vip.xiaonuo.dev.modular.file.entity.DevFile;
 import vip.xiaonuo.dev.modular.file.enums.DevFileBucketAuthEnum;
 import vip.xiaonuo.dev.modular.file.enums.DevFileEngineTypeEnum;
 import vip.xiaonuo.dev.modular.file.mapper.DevFileMapper;
-import vip.xiaonuo.dev.modular.file.param.DevFileDownloadParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileIdParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileListParam;
-import vip.xiaonuo.dev.modular.file.param.DevFilePageParam;
-import vip.xiaonuo.dev.modular.file.param.DevFileUrlListParam;
+import vip.xiaonuo.dev.modular.file.param.*;
 import vip.xiaonuo.dev.modular.file.service.DevFileService;
 import vip.xiaonuo.dev.modular.file.util.*;
 
@@ -67,16 +61,12 @@ import javax.imageio.ImageReadParam;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
-import java.io.File;
-import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
+import java.io.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
 
@@ -242,12 +232,25 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
     @Transactional(rollbackFor = Exception.class)
     @Override
     public void delete(List<DevFileIdParam> devFileIdParamList) {
-        this.removeByIds(CollStreamUtil.toList(devFileIdParamList, DevFileIdParam::getId));
+        List<String> devFileIdList = CollStreamUtil.toList(devFileIdParamList, DevFileIdParam::getId);
+        checkDeleteGuard(devFileIdList, false);
+        this.removeByIds(devFileIdList);
     }
 
     @Override
     public void deleteAbsolute(DevFileIdParam devFileIdParam) {
         DevFile devFile = this.queryEntity(devFileIdParam.getId());
+        checkDeleteGuard(List.of(devFile.getId()), true);
+        deleteStorageAndRecord(devFile);
+    }
+
+    /**
+     * 删除存储对象与文件记录，还有其他记录共用该对象时只删本条记录
+     *
+     * @author yubaoshan
+     * @date 2026/10/26 14:00
+     */
+    private void deleteStorageAndRecord(DevFile devFile) {
         // 按内容复用后多条记录可能共用一个存储对象，还有其他记录在用时只删本条记录，不删对象
         if (countOtherReferences(devFile) > 0) {
             this.baseMapper.deleteAbsoluteById(devFile.getId());
@@ -567,9 +570,16 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
 
     @Override
     public void generateThumbnail(String fileId) {
+        generateThumbnail(fileId, null);
+    }
+
+    @Override
+    public void generateThumbnail(String fileId, String imageFormat) {
         DevFile devFile = this.getById(fileId);
+        // 指定了图片格式（按文件头识别出的真实类型）时以它为准，否则按后缀判断
+        String format = StrUtil.isNotBlank(imageFormat) ? imageFormat.toLowerCase() : devFile == null ? null : devFile.getSuffix();
         if (ObjectUtil.isNull(devFile) || StrUtil.isNotBlank(devFile.getThumbnail())
-                || StrUtil.isBlank(devFile.getSuffix()) || !isPic(devFile.getSuffix())) {
+                || StrUtil.isBlank(format) || !isPic(format)) {
             return;
         }
         if (Convert.toLong(devFile.getSizeKb(), 0L) > THUMBNAIL_MAX_SIZE_KB) {
@@ -581,7 +591,7 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
         if (ObjectUtil.isNull(image)) {
             return;
         }
-        String thumbnail = ImgUtil.toBase64DataUri(ImgUtil.scale(image, THUMBNAIL_SIZE, THUMBNAIL_SIZE, null), devFile.getSuffix());
+        String thumbnail = ImgUtil.toBase64DataUri(ImgUtil.scale(image, THUMBNAIL_SIZE, THUMBNAIL_SIZE, null), format);
         // 只在仍无缩略图时写入，不覆盖其他途径已生成的结果
         this.update(new LambdaUpdateWrapper<DevFile>().eq(DevFile::getId, fileId).isNull(DevFile::getThumbnail)
                 .set(DevFile::getThumbnail, thumbnail));
@@ -717,6 +727,236 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
                 break;
             default:
                 throw new CommonException("不支持的存储引擎：{}", engine);
+        }
+    }
+
+    @Override
+    public byte[] readFileHead(String engine, String bucket, String fileKey, int maxBytes) {
+        // RUSTFS未指定桶时取默认桶，与登记已存在对象的口径一致
+        if (DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine) && StrUtil.isBlank(bucket)) {
+            bucket = DevFileRustFsUtil.getDefaultBucketName();
+        }
+        DevFileEngineTypeEnum engineType = resolveEngineType(engine, bucket, fileKey);
+        int limit = Math.max(1, maxBytes);
+        if (DevFileEngineTypeEnum.RUSTFS == engineType) {
+            return DevFileRustFsUtil.readFileHead(bucket, fileKey, limit);
+        }
+        if (DevFileEngineTypeEnum.LOCAL == engineType) {
+            File file = DevFileLocalUtil.getFileByBucketNameAndKey(bucket, fileKey);
+            try (InputStream inputStream = FileUtil.getInputStream(file)) {
+                return DevFileRustFsUtil.readAtMost(inputStream, limit);
+            } catch (IOException e) {
+                throw new CommonException("读取本地文件头失败：{}", e.getMessage());
+            }
+        }
+        // 其他引擎没有范围读取封装，边读边收，收满上限后中断读取
+        HeadCollectOutputStream outputStream = new HeadCollectOutputStream(limit);
+        try {
+            writeFileToStream(engine, bucket, fileKey, outputStream);
+        } catch (Exception e) {
+            if (!outputStream.isFull()) {
+                throw e;
+            }
+        }
+        return outputStream.toByteArray();
+    }
+
+    @Override
+    public JSONObject initMultipartUpload(String engine, String fileName) {
+        // 只有RUSTFS接了原生分片，其他引擎由调用方本地暂存分片后整体写入
+        if (!DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine)) {
+            return null;
+        }
+        if (StrUtil.isBlank(fileName)) {
+            throw new CommonException("待上传的文件名不能为空");
+        }
+        // 下载地址依赖后端域名，先校验再发起分片
+        getBackendUrl();
+        String bucketName = DevFileRustFsUtil.getDefaultBucketName();
+        String fileKey = genFileKeyByName(IdWorker.getIdStr(), fileName);
+        String uploadId = DevFileRustFsUtil.createMultipartUpload(bucketName, fileKey);
+        return JSONUtil.createObj().set("engine", DevFileEngineTypeEnum.RUSTFS.getValue()).set("bucket", bucketName)
+                .set("fileKey", fileKey).set("uploadId", uploadId);
+    }
+
+    @Override
+    public String uploadMultipartPart(String engine, String bucket, String fileKey, String uploadId, int partNumber,
+                                      InputStream inputStream, long size) {
+        checkMultipartEngine(engine, bucket, fileKey, uploadId);
+        if (partNumber < 1 || partNumber > 10000) {
+            throw new CommonException("分片序号须在1到10000之间：{}", partNumber);
+        }
+        return DevFileRustFsUtil.uploadPart(bucket, fileKey, uploadId, partNumber, inputStream, size);
+    }
+
+    @Override
+    public String completeMultipartUpload(String engine, String bucket, String fileKey, String uploadId, int partTotal,
+                                          String fileName, Long sizeBytes) {
+        checkMultipartEngine(engine, bucket, fileKey, uploadId);
+        if (StrUtil.isBlank(fileName) || ObjectUtil.isNull(sizeBytes) || sizeBytes < 0) {
+            throw new CommonException("合并分片时文件名与文件大小不能为空");
+        }
+        String backendUrl = getBackendUrl();
+        DevFileRustFsUtil.completeMultipartUpload(bucket, fileKey, uploadId, partTotal);
+        Long actualSize = DevFileRustFsUtil.getFileSize(bucket, fileKey);
+        if (!sizeBytes.equals(actualSize)) {
+            // 合并结果与声明大小不符时删掉对象，不留下无记录的孤立对象
+            DevFileRustFsUtil.deleteFile(bucket, fileKey);
+            throw new CommonException("合并后的文件大小（{}字节）与声明大小（{}字节）不一致", actualSize, sizeBytes);
+        }
+        String fileId = IdWorker.getIdStr();
+        DevFile devFile = buildAuthDevFile(fileId, DevFileEngineTypeEnum.RUSTFS.getValue(), bucket, fileKey, fileName, sizeBytes,
+                DevFileRustFsUtil.getFileAuthUrl(bucket, fileKey), backendUrl);
+        this.save(devFile);
+        return fileId;
+    }
+
+    @Override
+    public void abortMultipartUpload(String engine, String bucket, String fileKey, String uploadId) {
+        checkMultipartEngine(engine, bucket, fileKey, uploadId);
+        DevFileRustFsUtil.abortMultipartUpload(bucket, fileKey, uploadId);
+    }
+
+    @Override
+    public JSONObject getObjectLockInfo(String engine, String bucket) {
+        JSONObject result;
+        if (DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine)) {
+            result = DevFileRustFsUtil.getBucketObjectLock(bucket);
+        } else if (DevFileEngineTypeEnum.MINIO.getValue().equalsIgnoreCase(engine)) {
+            result = DevFileMinIoUtil.getBucketObjectLock(bucket);
+        } else {
+            return JSONUtil.createObj().set("engine", engine).set("bucket", bucket).set("supported", false).set("lockEnabled", false);
+        }
+        return result.set("engine", engine.toUpperCase()).set("supported", true);
+    }
+
+    @Override
+    public int setObjectLegalHold(String engine, String bucket, String fileKey, boolean on) {
+        if (StrUtil.hasBlank(bucket, fileKey)) {
+            throw new CommonException("设置法律保留时桶与文件键不能为空");
+        }
+        if (DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine)) {
+            return DevFileRustFsUtil.setLegalHold(bucket, fileKey, on);
+        }
+        if (DevFileEngineTypeEnum.MINIO.getValue().equalsIgnoreCase(engine)) {
+            return DevFileMinIoUtil.setLegalHold(bucket, fileKey, on);
+        }
+        throw new CommonException("存储引擎{}不支持对象锁", engine);
+    }
+
+    @Override
+    public int setObjectRetention(String engine, String bucket, String fileKey, Date retainUntil) {
+        if (StrUtil.hasBlank(bucket, fileKey)) {
+            throw new CommonException("设置保留期时桶与文件键不能为空");
+        }
+        if (DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine)) {
+            return DevFileRustFsUtil.setGovernanceRetention(bucket, fileKey, retainUntil);
+        }
+        if (DevFileEngineTypeEnum.MINIO.getValue().equalsIgnoreCase(engine)) {
+            return DevFileMinIoUtil.setGovernanceRetention(bucket, fileKey, retainUntil);
+        }
+        throw new CommonException("存储引擎{}不支持对象锁", engine);
+    }
+
+    @Override
+    public int deleteAbsoluteAllVersions(String id, boolean bypassGovernance) {
+        DevFile devFile = this.getByIdIncludeDeleted(id);
+        if (ObjectUtil.isEmpty(devFile)) {
+            throw new CommonException("文件不存在，id值为：{}", id);
+        }
+        checkDeleteGuard(List.of(devFile.getId()), true);
+        String engine = devFile.getEngine();
+        boolean versionedEngine = DevFileEngineTypeEnum.RUSTFS.getValue().equals(engine) || DevFileEngineTypeEnum.MINIO.getValue().equals(engine);
+        // 其他引擎没有对象版本，按原物理删除处理
+        if (!versionedEngine) {
+            deleteStorageAndRecord(devFile);
+            return 1;
+        }
+        // 其他记录仍共用该存储对象，或记录没有文件键时只删本条记录
+        if (countOtherReferences(devFile) > 0 || StrUtil.isBlank(devFile.getFileKey())) {
+            this.baseMapper.deleteAbsoluteById(devFile.getId());
+            return 0;
+        }
+        int deleted = DevFileEngineTypeEnum.RUSTFS.getValue().equals(engine)
+                ? DevFileRustFsUtil.deleteAllVersions(devFile.getBucket(), devFile.getFileKey(), bypassGovernance)
+                : DevFileMinIoUtil.deleteAllVersions(devFile.getBucket(), devFile.getFileKey(), bypassGovernance);
+        this.baseMapper.deleteAbsoluteById(devFile.getId());
+        return deleted;
+    }
+
+    @Override
+    public DevFile getByIdIncludeDeleted(String id) {
+        return StrUtil.isBlank(id) ? null : this.baseMapper.selectByIdIncludeDeleted(id);
+    }
+
+    /**
+     * 校验原生分片的引擎与定位信息，目前只支持RUSTFS
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 20:00
+     */
+    private static void checkMultipartEngine(String engine, String bucket, String fileKey, String uploadId) {
+        if (!DevFileEngineTypeEnum.RUSTFS.getValue().equalsIgnoreCase(engine)) {
+            throw new CommonException("原生分片上传暂只支持RUSTFS存储引擎，当前引擎：{}", engine);
+        }
+        if (StrUtil.hasBlank(bucket, fileKey, uploadId)) {
+            throw new CommonException("分片上传的桶、文件键与上传ID不能为空");
+        }
+    }
+
+    /**
+     * 只收前若干字节的输出流，收满后抛异常让上游停止读取
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    private static class HeadCollectOutputStream extends OutputStream {
+
+        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+
+        private final int limit;
+
+        HeadCollectOutputStream(int limit) {
+            this.limit = limit;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            write(new byte[]{(byte) b}, 0, 1);
+        }
+
+        @Override
+        public void write(byte[] bytes, int off, int len) throws IOException {
+            int remain = limit - buffer.size();
+            if (remain > 0) {
+                buffer.write(bytes, off, Math.min(remain, len));
+            }
+            if (buffer.size() >= limit) {
+                throw new IOException("已读满文件头");
+            }
+        }
+
+        boolean isFull() {
+            return buffer.size() >= limit;
+        }
+
+        byte[] toByteArray() {
+            return buffer.toByteArray();
+        }
+    }
+
+    /**
+     * 依次调用其他插件的删除守卫，任一守卫不允许时抛出异常，没有守卫时放行
+     *
+     * @author yubaoshan
+     * @date 2026/10/25 16:00
+     */
+    private void checkDeleteGuard(List<String> devFileIdList, boolean absolute) {
+        if (CollUtil.isEmpty(devFileIdList)) {
+            return;
+        }
+        for (DevFileDeleteGuardApi guard : SpringUtil.getBeansOfType(DevFileDeleteGuardApi.class).values()) {
+            guard.checkDelete(devFileIdList, absolute);
         }
     }
 
