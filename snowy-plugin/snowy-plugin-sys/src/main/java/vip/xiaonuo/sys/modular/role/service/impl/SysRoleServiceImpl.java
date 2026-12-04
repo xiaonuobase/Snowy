@@ -427,6 +427,13 @@ public class SysRoleServiceImpl extends ServiceImpl<SysRoleMapper, SysRole> impl
                 sysButtonList.add(sysMenu);
             }
         });
+        // 按排序码升序，保证顺序确定且与左侧导航一致；排序码为空的历史数据排到末尾，避免拆箱空指针
+        sysModuleList.sort(Comparator.comparingInt((SysMenu sysModule) -> ObjectUtil.defaultIfNull(sysModule.getSortCode(), Integer.MAX_VALUE))
+                .thenComparing(SysMenu::getId));
+        sysMenuList.sort(Comparator.comparingInt((SysMenu sysMenu) -> ObjectUtil.defaultIfNull(sysMenu.getSortCode(), Integer.MAX_VALUE))
+                .thenComparing(SysMenu::getId));
+        sysButtonList.sort(Comparator.comparingInt((SysMenu sysButton) -> ObjectUtil.defaultIfNull(sysButton.getSortCode(), Integer.MAX_VALUE))
+                .thenComparing(SysMenu::getId));
         List<SysRoleGrantResourceTreeResult.SysRoleGrantResourceMenuResult> leafMenuList = CollectionUtil.newArrayList();
         SysMenu rootSysMenu = new SysMenu();
         rootSysMenu.setId("0");
