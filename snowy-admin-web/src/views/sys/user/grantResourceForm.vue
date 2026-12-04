@@ -108,10 +108,11 @@
 
 	// 获取数据
 	const loadData = async () => {
-		// firstShowMap = {} // 重置单元格合并映射
 		// 如果有数据，我们再不去反复的查询
 		if (echoDatalist.value.length > 0) {
-			loadDatas.value = echoDatalist.value.find((f) => f.id === moduleId.value).menu
+			// 这里必须保持联动，不可克隆
+			const currentModule = echoDatalist.value.find((f) => f.id === moduleId.value)
+			loadDatas.value = currentModule?.menu || []
 		} else {
 			// 获取表格数据
 			spinningLoading.value = true
@@ -124,8 +125,17 @@
 			spinningLoading.value = false
 			echoDatalist.value = echoModuleData(res, resEcho)
 			moduleId.value = res[0].id
-			loadDatas.value = echoDatalist.value[0].menu
+			loadDatas.value = echoDatalist.value[0]?.menu || []
 		}
+		// 每次加载/切换模块都按当前模块重算合并索引，避免跨模块累加及索引越界
+		firstShowMap.value = {}
+		loadDatas.value.forEach((item, index) => {
+			if (firstShowMap.value[item.parentName]) {
+				firstShowMap.value[item.parentName].push(index)
+			} else {
+				firstShowMap.value[item.parentName] = [index]
+			}
+		})
 	}
 	const checkFieldKeys = ['button']
 	const visible = ref(false)
@@ -173,27 +183,15 @@
 					}
 				})
 
-				// 排序
-				module.menu.sort((a, b) => {
-					// 首先比较parentName属性
-					let nameComparison = b.parentName.localeCompare(a.parentName)
-					if (nameComparison !== 0) {
-						// 如果parentName不同，直接返回parentName的比较结果
-						return nameComparison
-					} else {
-						// 如果name相同，则比较parentId属性，直接返回parentId的差值
-						return Number(a.parentId) - Number(b.parentId)
-					}
-				})
-				// 缓存加入索引
+				// 按一级目录分组：同组行必须连续，否则首列合并单元格会跨组错位；
+				// 组间顺序取各组首行在后端返回（SORT_CODE 升序）中的位置，组内保持后端顺序
+				const groupFirstIndex = {}
 				module.menu.forEach((item, index) => {
-					// 下面就是用来知道不同的一级菜单里面有几个二级菜单，以及他们所在的索引
-					if (firstShowMap.value[item.parentName]) {
-						firstShowMap.value[item.parentName].push(index)
-					} else {
-						firstShowMap.value[item.parentName] = [index]
+					if (groupFirstIndex[item.parentName] === undefined) {
+						groupFirstIndex[item.parentName] = index
 					}
 				})
+				module.menu.sort((a, b) => groupFirstIndex[a.parentName] - groupFirstIndex[b.parentName])
 			}
 		})
 		return data
