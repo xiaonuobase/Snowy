@@ -43,6 +43,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.ibatis.mapping.DatabaseIdProvider;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.mapping.SqlSource;
@@ -61,6 +62,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.jdbc.support.JdbcUtils;
 import org.springframework.stereotype.Component;
 import org.springframework.util.ResourceUtils;
+import org.springframework.web.servlet.HandlerInterceptor;
 import org.springframework.web.servlet.config.annotation.InterceptorRegistry;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
@@ -661,6 +663,16 @@ public class GlobalConfigure implements WebMvcConfigurer {
         /** 更新时间 */
         private static final String UPDATE_TIME = "updateTime";
 
+        /** 请求级缓存的用户id，避免批量写入（如saveBatch）时每条实体重复解析登录用户 */
+        private static final ThreadLocal<String> USER_ID_CACHE = new ThreadLocal<>();
+
+        /**
+         * 清理当前线程缓存的用户id（请求结束时调用，避免线程池复用导致串用户）
+         */
+        public static void clearUserIdCache() {
+            USER_ID_CACHE.remove();
+        }
+
         @Override
         public void insertFill(MetaObject metaObject) {
             try {
@@ -704,25 +716,33 @@ public class GlobalConfigure implements WebMvcConfigurer {
          * 获取用户id
          */
         private String getUserId() {
+            // 优先读取请求级缓存，未命中才解析登录用户
+            String cachedUserId = USER_ID_CACHE.get();
+            if (ObjectUtil.isNotEmpty(cachedUserId)) {
+                return cachedUserId;
+            }
+            String userId;
             try {
                 try {
                     String loginId = StpUtil.getLoginIdAsString();
                     if (ObjectUtil.isNotEmpty(loginId)) {
-                        return loginId;
+                        userId = loginId;
                     } else {
-                        return "-1";
+                        userId = "-1";
                     }
                 } catch (Exception e) {
                     String clientLoginId = StpClientUtil.getLoginIdAsString();
                     if (ObjectUtil.isNotEmpty(clientLoginId)) {
-                        return clientLoginId;
+                        userId = clientLoginId;
                     } else {
-                        return "-1";
+                        userId = "-1";
                     }
                 }
             } catch (Exception e) {
-                return "-1";
+                userId = "-1";
             }
+            USER_ID_CACHE.set(userId);
+            return userId;
         }
     }
 
@@ -797,5 +817,12 @@ public class GlobalConfigure implements WebMvcConfigurer {
     public void addInterceptors(InterceptorRegistry registry) {
         // 注册注解拦截器，并排除不需要注解鉴权的接口地址 (与登录拦截器无关，只是说明哪些接口不需要被拦截器拦截，此处都拦截)
         registry.addInterceptor(new CommonTraceInterceptor()).addPathPatterns("/**");
+        // 请求结束后清理自动填充的用户id请求级缓存，避免线程池复用导致用户串号
+        registry.addInterceptor(new HandlerInterceptor() {
+            @Override
+            public void afterCompletion(HttpServletRequest request, HttpServletResponse response, Object handler, Exception ex) {
+                CustomMetaObjectHandler.clearUserIdCache();
+            }
+        }).addPathPatterns("/**");
     }
 }
