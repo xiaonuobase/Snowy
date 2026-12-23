@@ -54,7 +54,7 @@ public class DevLogUtil {
             devLog.setMethodName(joinPoint.getSignature().getName());
             devLog.setReqMethod(method);
             devLog.setReqUrl(requestURI);
-            devLog.setParamJson(CommonJoinPointUtil.getArgsJsonString(joinPoint));
+            devLog.setParamJson(CommonJoinPointUtil.getArgsJsonString(joinPoint, commonLog.ignoredProperties()));
             devLog.setResultJson(resultJson);
             devLog.setOpTime(DateTime.now());
             devLog.setOpUser(userName);
@@ -83,7 +83,7 @@ public class DevLogUtil {
             devLog.setMethodName(joinPoint.getSignature().getName());
             devLog.setReqMethod(method);
             devLog.setReqUrl(requestURI);
-            devLog.setParamJson(CommonJoinPointUtil.getArgsJsonString(joinPoint));
+            devLog.setParamJson(CommonJoinPointUtil.getArgsJsonString(joinPoint, commonLog.ignoredProperties()));
             devLog.setOpTime(DateTime.now());
             devLog.setOpUser(userName);
             creatLogSignValue(devLog);

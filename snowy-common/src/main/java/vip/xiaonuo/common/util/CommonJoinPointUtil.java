@@ -41,6 +41,16 @@ public class CommonJoinPointUtil {
      * @date 2022/9/2 15:51
      */
     public static String getArgsJsonString(JoinPoint joinPoint) {
+        return getArgsJsonString(joinPoint, new String[0]);
+    }
+
+    /**
+     * 获取切面的参数json，并去除指定属性
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    public static String getArgsJsonString(JoinPoint joinPoint, String... ignoredProperties) {
         Signature signature = joinPoint.getSignature();
         // 参数名数组
         String[] parameterNames = ((MethodSignature) signature).getParameterNames();
@@ -49,6 +59,14 @@ public class CommonJoinPointUtil {
         Object[] args = joinPoint.getArgs();
         for (int i = 0; i < args.length; i++) {
             if(ObjectUtil.isNotEmpty(args[i]) && isUsefulParam(args[i])) {
+                if (ignoredProperties != null && ignoredProperties.length > 0) {
+                    try {
+                        Object safe = JSONUtil.parse(JSONUtil.toJsonStr(args[i]));
+                        removeProperties(safe, new java.util.HashSet<>(java.util.Arrays.asList(ignoredProperties)));
+                        map.put(parameterNames[i], JSONUtil.toJsonStr(safe));
+                    } catch (RuntimeException unreadable) { map.put(parameterNames[i], "[已隐藏无法脱敏的参数]"); }
+                    continue;
+                }
                 if(JSONUtil.isTypeJSON(StrUtil.toString(args[i]))) {
                     try {
                         JSONObject jsonObject = JSONUtil.parseObj(args[i]);
@@ -66,6 +84,21 @@ public class CommonJoinPointUtil {
             }
         }
         return JSONUtil.toJsonStr(map);
+    }
+
+    /**
+     * 递归去除指定属性
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private static void removeProperties(Object value, java.util.Set<String> names) {
+        if (value instanceof JSONObject object) {
+            names.forEach(object::remove);
+            object.values().forEach(item -> removeProperties(item, names));
+        } else if (value instanceof cn.hutool.json.JSONArray array) {
+            array.forEach(item -> removeProperties(item, names));
+        }
     }
 
     /**

@@ -35,6 +35,54 @@ import java.util.List;
 public interface DevFileService extends IService<DevFile> {
 
     /**
+     * 预留上传文件
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    String prepareUpload(String engine, String fileName, Long size, String ownerId);
+
+    /**
+     * 校验文件是否属于指定用户
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    boolean isFileOwnedBy(String fileId, String ownerId);
+
+    /**
+     * 写入预留文件并绑定为原文件的派生文件
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    void writePreparedDerivedUpload(String fileId, MultipartFile file, String parentFileId);
+
+    /**
+     * 预留上传文件并指定是否鉴权下载
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    String prepareUpload(String engine, String fileName, Long size, String ownerId, boolean isDownloadAuth);
+
+    /**
+     * 写入预留文件，须在业务事务内调用
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    void writePreparedUpload(String fileId, MultipartFile file);
+
+    /**
+     * 回收未提交的预留文件，返回等待、保留或已删除状态
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    String cleanupPreparedUpload(String fileId);
+
+    /**
      * MultipartFile文件上传，返回文件id
      *
      * @author xuyuxiang

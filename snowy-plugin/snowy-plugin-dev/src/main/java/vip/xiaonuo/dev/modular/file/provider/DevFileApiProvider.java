@@ -54,6 +54,36 @@ public class DevFileApiProvider implements DevFileApi {
     private DevFileService devFileService;
 
     @Override
+    public String prepareDynamicUpload(String fileName, Long size, String ownerId) {
+        return devFileService.prepareUpload(devConfigApi.getValueByKey(SNOWY_SYS_DEFAULT_FILE_ENGINE_KEY), fileName, size, ownerId);
+    }
+
+    @Override
+    public String prepareDynamicUpload(String fileName, Long size, String ownerId, boolean isDownloadAuth) {
+        return devFileService.prepareUpload(devConfigApi.getValueByKey(SNOWY_SYS_DEFAULT_FILE_ENGINE_KEY), fileName, size, ownerId, isDownloadAuth);
+    }
+
+    @Override
+    public boolean isFileOwnedBy(String fileId, String ownerId) {
+        return devFileService.isFileOwnedBy(fileId, ownerId);
+    }
+
+    @Override
+    public void writePreparedDerivedUpload(String fileId, MultipartFile file, String parentFileId) {
+        devFileService.writePreparedDerivedUpload(fileId, file, parentFileId);
+    }
+
+    @Override
+    public void writePreparedUpload(String fileId, MultipartFile file) {
+        devFileService.writePreparedUpload(fileId, file);
+    }
+
+    @Override
+    public String cleanupPreparedUpload(String fileId) {
+        return devFileService.cleanupPreparedUpload(fileId);
+    }
+
+    @Override
     public String uploadDynamicReturnId(MultipartFile file) {
         return devFileService.uploadReturnId(devConfigApi.getValueByKey(SNOWY_SYS_DEFAULT_FILE_ENGINE_KEY), file);
     }

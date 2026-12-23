@@ -12,6 +12,7 @@
  */
 package vip.xiaonuo.dev.modular.file.service.impl;
 
+import cn.dev33.satoken.stp.StpUtil;
 import cn.hutool.core.collection.CollStreamUtil;
 import cn.hutool.core.collection.CollUtil;
 import cn.hutool.core.convert.Convert;
@@ -21,6 +22,7 @@ import cn.hutool.core.io.FileUtil;
 import cn.hutool.core.io.IoUtil;
 import cn.hutool.core.util.*;
 import cn.hutool.crypto.SecureUtil;
+import cn.hutool.crypto.digest.DigestUtil;
 import cn.hutool.crypto.digest.HMac;
 import cn.hutool.crypto.digest.HmacAlgorithm;
 import cn.hutool.extra.spring.SpringUtil;
@@ -28,6 +30,7 @@ import cn.hutool.http.ContentType;
 import cn.hutool.http.HttpUtil;
 import cn.hutool.json.JSONObject;
 import cn.hutool.json.JSONUtil;
+import cn.hutool.system.SystemUtil;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
@@ -38,19 +41,27 @@ import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
 import jakarta.annotation.Resource;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataAccessException;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.TransactionStatus;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.interceptor.TransactionAspectSupport;
 import org.springframework.web.multipart.MultipartFile;
+import vip.xiaonuo.common.enums.CommonDeleteFlagEnum;
 import vip.xiaonuo.common.exception.CommonException;
 import vip.xiaonuo.common.page.CommonPageRequest;
 import vip.xiaonuo.common.pojo.CommonResult;
 import vip.xiaonuo.common.prop.CommonProperties;
 import vip.xiaonuo.common.util.CommonDownloadUtil;
 import vip.xiaonuo.common.util.CommonResponseUtil;
+import vip.xiaonuo.dev.api.DevConfigApi;
 import vip.xiaonuo.dev.api.DevFileDeleteGuardApi;
+import vip.xiaonuo.dev.api.enums.DevFileCleanupResultEnum;
 import vip.xiaonuo.dev.modular.file.entity.DevFile;
 import vip.xiaonuo.dev.modular.file.enums.DevFileBucketAuthEnum;
 import vip.xiaonuo.dev.modular.file.enums.DevFileEngineTypeEnum;
+import vip.xiaonuo.dev.modular.file.enums.DevFileUploadStateEnum;
 import vip.xiaonuo.dev.modular.file.mapper.DevFileMapper;
 import vip.xiaonuo.dev.modular.file.param.*;
 import vip.xiaonuo.dev.modular.file.service.DevFileService;
@@ -64,11 +75,14 @@ import java.awt.image.BufferedImage;
 import java.io.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Date;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Objects;
+import java.util.TreeMap;
 
 /**
  * 文件Service接口实现类
@@ -83,6 +97,9 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
     @Resource
     private CommonProperties commonProperties;
 
+    @Resource
+    private DevConfigApi devConfigApi;
+
     /** 补生成缩略图时读回的文件大小上限（KB），超过跳过，避免大文件整读进内存 */
     private static final long THUMBNAIL_MAX_SIZE_KB = 20 * 1024;
 
@@ -91,6 +108,327 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
 
     /** 文件下载签名密钥 */
     private static final String FILE_DOWNLOAD_SIGN_SECRET = "snowy_file_download_secret_key_2025";
+
+    /** 文件扩展信息中的预留上传字段 */
+    private static final String UPLOAD_RESERVATION_KEY = "uploadReservation";
+
+    /** 文件扩展信息中的复用来源字段 */
+    private static final String SHARED_FROM_KEY = "sharedFrom";
+
+    /** 文件扩展信息中的已被复用标记 */
+    private static final String SHARED_KEY = "shared";
+
+    /** 本地存储目录（Windows）配置键 */
+    private static final String SNOWY_FILE_LOCAL_FOLDER_FOR_WINDOWS_KEY = "SNOWY_FILE_LOCAL_FOLDER_FOR_WINDOWS";
+
+    /** 本地存储目录（Unix）配置键 */
+    private static final String SNOWY_FILE_LOCAL_FOLDER_FOR_UNIX_KEY = "SNOWY_FILE_LOCAL_FOLDER_FOR_UNIX";
+
+    /** 阿里云地域节点配置键 */
+    private static final String SNOWY_FILE_ALIYUN_END_POINT_KEY = "SNOWY_FILE_ALIYUN_END_POINT";
+
+    /** 腾讯云地域配置键 */
+    private static final String SNOWY_FILE_TENCENT_REGION_ID_KEY = "SNOWY_FILE_TENCENT_REGION_ID";
+
+    /** MINIO服务地址配置键 */
+    private static final String SNOWY_FILE_MINIO_END_POINT_KEY = "SNOWY_FILE_MINIO_END_POINT";
+
+    /** RUSTFS服务地址配置键 */
+    private static final String SNOWY_FILE_RUSTFS_END_POINT_KEY = "SNOWY_FILE_RUSTFS_END_POINT";
+
+    /** RUSTFS区域配置键 */
+    private static final String SNOWY_FILE_RUSTFS_REGION_KEY = "SNOWY_FILE_RUSTFS_REGION";
+
+    /** FTP主机配置键 */
+    private static final String SNOWY_FILE_FTP_HOST_KEY = "SNOWY_FILE_FTP_HOST";
+
+    /** FTP端口配置键 */
+    private static final String SNOWY_FILE_FTP_PORT_KEY = "SNOWY_FILE_FTP_PORT";
+
+    /** FTP基础路径配置键 */
+    private static final String SNOWY_FILE_FTP_BASE_PATH_KEY = "SNOWY_FILE_FTP_BASE_PATH";
+
+    /** FTP用户名配置键 */
+    private static final String SNOWY_FILE_FTP_USERNAME_KEY = "SNOWY_FILE_FTP_USERNAME";
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public String prepareUpload(String engine, String fileName, Long size, String ownerId) {
+        return prepareUpload(engine, fileName, size, ownerId, true);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public String prepareUpload(String engine, String fileName, Long size, String ownerId, boolean isDownloadAuth) {
+        if (StrUtil.hasBlank(fileName, ownerId) || ObjectUtil.isNull(size) || size < 0) {
+            throw new CommonException("预留上传信息不完整");
+        }
+        String type = StrUtil.blankToDefault(engine, DevFileEngineTypeEnum.LOCAL.getValue());
+        DevFileEngineTypeEnum engineType = Arrays.stream(DevFileEngineTypeEnum.values())
+                .filter(item -> item.getValue().equals(type))
+                .findFirst()
+                .orElseThrow(() -> new CommonException("不支持的文件引擎：{}", type));
+        String bucket = switch (engineType) {
+            case LOCAL -> "defaultBucketName";
+            case ALIYUN -> DevFileAliyunUtil.getDefaultBucketName();
+            case TENCENT -> DevFileTencentUtil.getDefaultBucketName();
+            case MINIO -> DevFileMinIoUtil.getDefaultBucketName();
+            case RUSTFS -> DevFileRustFsUtil.getDefaultBucketName();
+            case FTP -> DevFileFtpUtil.getDefaultBucketName();
+        };
+        String id = IdWorker.getIdStr();
+        DevFile file = buildStreamDevFile(id, type, bucket, genFileKeyByName(id, fileName), fileName, size, "", getBackendUrl(), isDownloadAuth);
+        // 审计列是20位用户ID，完整的C端/访客身份放元信息，下载按完整身份判断
+        String auditId = StrUtil.removePrefix(ownerId, "client_");
+        if (auditId.matches("[0-9]{1,20}")) {
+            file.setCreateUser(auditId);
+        }
+        JSONObject reservation = JSONUtil.createObj()
+                .set("state", DevFileUploadStateEnum.PENDING.getValue())
+                .set("size", size)
+                .set("ownerId", ownerId)
+                .set("binding", uploadBinding(type));
+        file.setExtJson(JSONUtil.createObj().set(UPLOAD_RESERVATION_KEY, reservation).toString());
+        if (!save(file)) {
+            throw new CommonException("预留文件记录保存失败");
+        }
+        return id;
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.MANDATORY, rollbackFor = Exception.class)
+    public void writePreparedUpload(String fileId, MultipartFile file) {
+        DevFile record = baseMapper.selectIncludingDeleted(fileId);
+        JSONObject reservation = reservation(record);
+        if (isDeleted(record) || !isUploadState(reservation, DevFileUploadStateEnum.PENDING)) {
+            throw new CommonException("预留上传已完成或不存在");
+        }
+        if (ObjectUtil.isNull(file) || !Objects.equals(record.getName(), StrUtil.blankToDefault(file.getOriginalFilename(), "未命名文件"))
+                || !Objects.equals(reservation.getLong("size"), file.getSize())) {
+            throw new CommonException("文件与预留信息不一致");
+        }
+        requireUploadBinding(record, reservation);
+        String bucket = record.getBucket();
+        String key = record.getFileKey();
+        String url;
+        try (InputStream input = file.getInputStream()) {
+            switch (resolveEngineType(record.getEngine(), bucket, key)) {
+                case LOCAL -> url = DevFileLocalUtil.storageFileWithReturnUrl(bucket, key, input);
+                case ALIYUN -> {
+                    DevFileAliyunUtil.storageFile(bucket, key, input, file.getSize());
+                    DevFileAliyunUtil.setFileAcl(bucket, key, DevFileBucketAuthEnum.PRIVATE);
+                    url = DevFileAliyunUtil.getFileAuthUrl(bucket, key);
+                }
+                case TENCENT -> {
+                    DevFileTencentUtil.storageFile(bucket, key, input, file.getSize());
+                    DevFileTencentUtil.setFileAcl(bucket, key, DevFileBucketAuthEnum.PRIVATE);
+                    url = DevFileTencentUtil.getFileAuthUrl(bucket, key);
+                }
+                case MINIO -> {
+                    DevFileMinIoUtil.storageFile(bucket, key, input, file.getSize());
+                    url = DevFileMinIoUtil.getFileAuthUrl(bucket, key);
+                }
+                case RUSTFS -> {
+                    DevFileRustFsUtil.storageFile(bucket, key, input, file.getSize());
+                    url = DevFileRustFsUtil.getFileAuthUrl(bucket, key);
+                }
+                case FTP -> {
+                    DevFileFtpUtil.storageFile(bucket, key, input);
+                    url = DevFileFtpUtil.getFileAuthUrl(bucket, key);
+                }
+                default -> throw new CommonException("不支持的文件引擎：{}", record.getEngine());
+            }
+        } catch (IOException e) {
+            throw new CommonException("读取上传文件失败");
+        }
+        reservation.set("state", DevFileUploadStateEnum.READY.getValue());
+        JSONObject ext = JSONUtil.parseObj(record.getExtJson()).set(UPLOAD_RESERVATION_KEY, reservation);
+        if (!update(new LambdaUpdateWrapper<DevFile>().eq(DevFile::getId, fileId)
+                .set(DevFile::getStoragePath, url).set(DevFile::getExtJson, ext.toString()))) {
+            throw new CommonException("上传完成状态保存失败");
+        }
+    }
+
+    @Override
+    @Transactional(rollbackFor = Exception.class)
+    public String cleanupPreparedUpload(String fileId) {
+        DevFile record = tryLockPreparedUpload(fileId);
+        if (ObjectUtil.isNull(record)) {
+            // 未取到记录时，区分已物理删除和正被其他事务写入
+            return baseMapper.countIncludingDeleted(fileId) == 0
+                    ? DevFileCleanupResultEnum.DELETED.getValue() : DevFileCleanupResultEnum.WAIT.getValue();
+        }
+        JSONObject reservation = reservation(record);
+        if (ObjectUtil.isNull(reservation)) {
+            throw new CommonException("文件不是可回收的预留上传");
+        }
+        if (isUploadState(reservation, DevFileUploadStateEnum.READY)) {
+            return DevFileCleanupResultEnum.RETAINED.getValue();
+        }
+        if (!isUploadState(reservation, DevFileUploadStateEnum.PENDING)) {
+            throw new CommonException("预留上传状态不合法");
+        }
+        requireUploadBinding(record, reservation);
+        // 预留后未写入时没有物理文件，只删除记录
+        if (ObjectUtil.isNull(getFileSize(record.getEngine(), record.getBucket(), record.getFileKey()))) {
+            checkDeleteGuard(List.of(fileId), true);
+            baseMapper.deleteAbsoluteById(fileId);
+            return DevFileCleanupResultEnum.DELETED.getValue();
+        }
+        DevFileIdParam param = new DevFileIdParam();
+        param.setId(fileId);
+        deleteAbsolute(param);
+        return DevFileCleanupResultEnum.DELETED.getValue();
+    }
+
+    /**
+     * 限时锁定预留文件，正被其他事务写入时返回空
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private DevFile tryLockPreparedUpload(String fileId) {
+        TransactionStatus status = TransactionAspectSupport.currentTransactionStatus();
+        Object savepoint = status.createSavepoint();
+        try {
+            return baseMapper.lockPreparedCleanup(fileId);
+        } catch (DataAccessException e) {
+            // 各数据库锁等待超时的异常类型不一致，统一回滚到保存点，由回收任务稍后重试
+            status.rollbackToSavepoint(savepoint);
+            log.warn(">>> 预留文件暂时无法锁定，等待下次回收，文件id：{}，原因：{}", fileId, e.getMessage());
+            return null;
+        }
+    }
+
+    @Override
+    public boolean isFileOwnedBy(String fileId, String ownerId) {
+        return StrUtil.isNotBlank(fileId) && isFileOwner(getById(fileId), ownerId);
+    }
+
+    @Override
+    @Transactional(propagation = Propagation.NESTED, rollbackFor = Exception.class)
+    public void writePreparedDerivedUpload(String fileId, MultipartFile file, String parentFileId) {
+        if (StrUtil.isBlank(parentFileId) || ObjectUtil.isNull(baseMapper.selectIncludingDeleted(parentFileId))) {
+            throw new CommonException("原文件不存在");
+        }
+        writePreparedUpload(fileId, file);
+        bindDerivedUpload(fileId, parentFileId);
+    }
+
+    /**
+     * 绑定派生文件与原文件
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private void bindDerivedUpload(String fileId, String parentFileId) {
+        if (StrUtil.hasBlank(fileId, parentFileId) || fileId.equals(parentFileId)) {
+            throw new CommonException("派生文件关系不合法");
+        }
+        // 始终先锁原文件，再锁派生文件，与原文件级联回收顺序保持一致
+        DevFile parent = baseMapper.selectIncludingDeleted(parentFileId);
+        DevFile child = baseMapper.selectIncludingDeleted(fileId);
+        JSONObject upload = reservation(child);
+        JSONObject parentUpload = reservation(parent);
+        if (isDeleted(child) || !isUploadState(upload, DevFileUploadStateEnum.READY)
+                || StrUtil.isNotBlank(upload.getStr("parentFileId"))
+                || !isFileOwner(parent, upload.getStr("ownerId"))
+                || (ObjectUtil.isNotNull(parentUpload) && StrUtil.isNotBlank(parentUpload.getStr("parentFileId")))) {
+            throw new CommonException("派生文件未就绪、归属不符或已绑定");
+        }
+        upload.set("parentFileId", parentFileId);
+        JSONObject ext = JSONUtil.parseObj(child.getExtJson()).set(UPLOAD_RESERVATION_KEY, upload);
+        if (!update(new LambdaUpdateWrapper<DevFile>().eq(DevFile::getId, fileId).set(DevFile::getExtJson, ext.toString()))) {
+            throw new CommonException("派生文件绑定失败");
+        }
+    }
+
+    /**
+     * 判断文件是否属于指定用户
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private boolean isFileOwner(DevFile file, String ownerId) {
+        if (isDeleted(file) || StrUtil.isBlank(ownerId)) {
+            return false;
+        }
+        JSONObject upload = reservation(file);
+        if (ObjectUtil.isNotNull(upload)) {
+            return isUploadState(upload, DevFileUploadStateEnum.READY) && ownerId.equals(upload.getStr("ownerId"));
+        }
+        return ownerId.equals(file.getCreateUser());
+    }
+
+    /**
+     * 判断文件记录是否不存在或已逻辑删除
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private boolean isDeleted(DevFile file) {
+        return ObjectUtil.isNull(file) || CommonDeleteFlagEnum.DELETED.name().equals(file.getDeleteFlag());
+    }
+
+    /**
+     * 判断预留信息是否处于指定状态
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private boolean isUploadState(JSONObject reservation, DevFileUploadStateEnum state) {
+        return ObjectUtil.isNotNull(reservation) && state.getValue().equals(reservation.getStr("state"));
+    }
+
+    /**
+     * 获取文件的预留信息
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private JSONObject reservation(DevFile file) {
+        if (ObjectUtil.isNull(file) || StrUtil.isBlank(file.getExtJson())) {
+            return null;
+        }
+        return JSONUtil.parseObj(file.getExtJson()).getJSONObject(UPLOAD_RESERVATION_KEY);
+    }
+
+    /**
+     * 校验存储配置与预留时是否一致
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private void requireUploadBinding(DevFile file, JSONObject reservation) {
+        if (!Objects.equals(reservation.getStr("binding"), uploadBinding(file.getEngine()))) {
+            throw new CommonException("文件存储目标已变化，保留预留记录并停止操作");
+        }
+    }
+
+    /**
+     * 计算存储配置摘要
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private String uploadBinding(String type) {
+        DevFileEngineTypeEnum engineType = Arrays.stream(DevFileEngineTypeEnum.values())
+                .filter(item -> item.getValue().equals(type))
+                .findFirst()
+                .orElseThrow(() -> new CommonException("不支持的文件引擎：{}", type));
+        List<String> keys = switch (engineType) {
+            case LOCAL -> List.of(SystemUtil.getOsInfo().isWindows() ? SNOWY_FILE_LOCAL_FOLDER_FOR_WINDOWS_KEY : SNOWY_FILE_LOCAL_FOLDER_FOR_UNIX_KEY);
+            case ALIYUN -> List.of(SNOWY_FILE_ALIYUN_END_POINT_KEY);
+            case TENCENT -> List.of(SNOWY_FILE_TENCENT_REGION_ID_KEY);
+            case MINIO -> List.of(SNOWY_FILE_MINIO_END_POINT_KEY);
+            case RUSTFS -> List.of(SNOWY_FILE_RUSTFS_END_POINT_KEY, SNOWY_FILE_RUSTFS_REGION_KEY);
+            case FTP -> List.of(SNOWY_FILE_FTP_HOST_KEY, SNOWY_FILE_FTP_PORT_KEY, SNOWY_FILE_FTP_BASE_PATH_KEY, SNOWY_FILE_FTP_USERNAME_KEY);
+        };
+        TreeMap<String, String> target = new TreeMap<>();
+        target.put("engine", type);
+        keys.forEach(key -> target.put(key, devConfigApi.getValueByKey(key)));
+        return DigestUtil.sha256Hex(JSONUtil.toJsonStr(target));
+    }
 
     @Override
     public String uploadReturnId(String engine, MultipartFile file) {
@@ -168,6 +506,18 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
             CommonResponseUtil.renderError(response, "该文件需要授权下载，请使用授权接口authDownload进行下载！");
             return;
         }
+        // 预留上传的文件只允许归属人在上传完成后下载，存量文件沿用原有规则
+        JSONObject upload = reservation(devFile);
+        if (ObjectUtil.isNotNull(upload)) {
+            if (!isUploadState(upload, DevFileUploadStateEnum.READY)) {
+                CommonResponseUtil.renderError(response, "文件上传尚未完成");
+                return;
+            }
+            if (isDownloadAuth && (!StpUtil.isLogin() || !isFileOwner(devFile, StpUtil.getLoginIdAsString()))) {
+                CommonResponseUtil.renderError(response, "无权下载该文件");
+                return;
+            }
+        }
         String engine = devFile.getEngine();
         boolean knownEngine = Arrays.stream(DevFileEngineTypeEnum.values()).anyMatch(item -> item.getValue().equals(engine));
         if (knownEngine) {
@@ -237,10 +587,28 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
         this.removeByIds(devFileIdList);
     }
 
+    @Transactional(rollbackFor = Exception.class)
     @Override
     public void deleteAbsolute(DevFileIdParam devFileIdParam) {
-        DevFile devFile = this.queryEntity(devFileIdParam.getId());
+        if (ObjectUtil.isNull(devFileIdParam) || StrUtil.isBlank(devFileIdParam.getId())) {
+            throw new CommonException("待删除文件编号不能为空");
+        }
+        // 已物理删除视为成功，保证回收任务重试时可重复执行
+        DevFile devFile = this.baseMapper.selectIncludingDeleted(devFileIdParam.getId());
+        if (ObjectUtil.isNull(devFile)) {
+            return;
+        }
         checkDeleteGuard(List.of(devFile.getId()), true);
+        JSONObject upload = reservation(devFile);
+        if (ObjectUtil.isNotNull(upload)) {
+            requireUploadBinding(devFile, upload);
+        }
+        // 派生文件随原文件一并回收
+        for (String derivedId : this.baseMapper.selectDerivedIds(devFile.getId())) {
+            DevFileIdParam derivedParam = new DevFileIdParam();
+            derivedParam.setId(derivedId);
+            deleteAbsolute(derivedParam);
+        }
         deleteStorageAndRecord(devFile);
     }
 
@@ -598,13 +966,19 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
     }
 
     @Override
+    @Transactional(rollbackFor = Exception.class)
     public String registerSharedFile(String sourceFileId, String targetEngine, String fileName, Long sizeBytes) {
         if (StrUtil.hasBlank(sourceFileId, targetEngine, fileName) || ObjectUtil.isNull(sizeBytes) || sizeBytes < 0) {
             return null;
         }
-        DevFile source = this.getById(sourceFileId);
+        // 与物理删除锁定同一源记录，避免核对对象存在后被并发删除
+        DevFile source = baseMapper.selectIncludingDeleted(sourceFileId);
         // 只复用目标引擎里的对象，数据随默认引擎收敛，不跨引擎混用
-        if (ObjectUtil.isNull(source) || !targetEngine.equals(source.getEngine()) || StrUtil.isBlank(source.getFileKey())) {
+        if (isDeleted(source) || !targetEngine.equals(source.getEngine()) || StrUtil.isBlank(source.getFileKey())) {
+            return null;
+        }
+        JSONObject upload = reservation(source);
+        if (ObjectUtil.isNotNull(upload) && !isUploadState(upload, DevFileUploadStateEnum.READY)) {
             return null;
         }
         Long actualSize;
@@ -624,8 +998,16 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
         if (ObjectUtil.isNotEmpty(devFile.getSuffix()) && isPic(devFile.getSuffix())) {
             devFile.setThumbnail(source.getThumbnail());
         }
-        devFile.setExtJson(JSONUtil.createObj().set("sharedFrom", sourceFileId).toString());
-        this.save(devFile);
+        devFile.setExtJson(JSONUtil.createObj().set(SHARED_FROM_KEY, sourceFileId).toString());
+        if (!this.save(devFile)) {
+            throw new CommonException("保存共享文件记录失败");
+        }
+        // 源记录标记已被复用，物理删除时据此加锁统计引用
+        JSONObject sourceExt = StrUtil.isBlank(source.getExtJson()) ? JSONUtil.createObj() : JSONUtil.parseObj(source.getExtJson());
+        if (!update(new LambdaUpdateWrapper<DevFile>().eq(DevFile::getId, sourceFileId)
+                .set(DevFile::getExtJson, sourceExt.set(SHARED_KEY, true).toString()))) {
+            throw new CommonException("更新源文件复用标记失败");
+        }
         return fileId;
     }
 
@@ -647,6 +1029,12 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
             queryWrapper.lambda().isNull(DevFile::getBucket);
         } else {
             queryWrapper.lambda().eq(DevFile::getBucket, devFile.getBucket());
+        }
+        JSONObject ext = StrUtil.isBlank(devFile.getExtJson()) ? JSONUtil.createObj() : JSONUtil.parseObj(devFile.getExtJson());
+        if (ext.containsKey(SHARED_KEY) || ext.containsKey(SHARED_FROM_KEY)) {
+            // 复用过的文件使用当前读，避免外层事务的旧快照漏掉刚提交的复用记录
+            queryWrapper.select("ID").last("FOR UPDATE");
+            return this.list(queryWrapper).size();
         }
         return this.count(queryWrapper);
     }
@@ -999,6 +1387,23 @@ public class DevFileServiceImpl extends ServiceImpl<DevFileMapper, DevFile> impl
         devFile.setStoragePath(storageUrl);
         devFile.setDownloadPath(backendUrl + "/dev/file/authDownload?id=" + fileId + "&token=");
         devFile.setIsDownloadAuth(true);
+        return devFile;
+    }
+
+    /**
+     * 组装预留上传的文件记录，按权限生成授权或签名下载地址
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    private DevFile buildStreamDevFile(String fileId, String engine, String bucketName, String fileKey, String fileName,
+                                       long size, String storageUrl, String backendUrl, boolean isDownloadAuth) {
+        DevFile devFile = buildAuthDevFile(fileId, engine, bucketName, fileKey, fileName, size, storageUrl, backendUrl);
+        if (!isDownloadAuth) {
+            devFile.setDownloadPath(backendUrl + "/dev/file/download?id=" + fileId
+                    + "&sign=" + URLEncoder.encode(generateDownloadSign(fileId), StandardCharsets.UTF_8));
+            devFile.setIsDownloadAuth(false);
+        }
         return devFile;
     }
 

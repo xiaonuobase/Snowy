@@ -32,3 +32,9 @@ logs/
 tmp/
 !**/src/main/resources/lib/*.jar
 !**/allatori/**
+
+# AI 技能同步指纹记录（本地文件，由 .agents/scripts/sync-skills.js 生成）
+.claude/skills-sync-manifest.json
+
+# macOS 系统文件
+.DS_Store

@@ -14,6 +14,11 @@ package vip.xiaonuo.dev.modular.file.mapper;
 
 import vip.xiaonuo.common.mapper.CommonDeleteAbsoluteMapper;
 import vip.xiaonuo.dev.modular.file.entity.DevFile;
+import org.apache.ibatis.annotations.Select;
+import org.apache.ibatis.annotations.Param;
+import org.apache.ibatis.annotations.Options;
+
+import java.util.List;
 
 /**
  * 文件Mapper接口
@@ -22,4 +27,41 @@ import vip.xiaonuo.dev.modular.file.entity.DevFile;
  * @date 2022/2/23 18:40
  **/
 public interface DevFileMapper extends CommonDeleteAbsoluteMapper<DevFile> {
+
+    /**
+     * 查询文件并锁定，包含已逻辑删除的记录
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    @Select("SELECT * FROM DEV_FILE WHERE ID = #{id} FOR UPDATE")
+    DevFile selectIncludingDeleted(@Param("id") String id);
+
+    /**
+     * 限时锁定待回收的预留文件，超过2秒未获得锁时抛出异常
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    @Options(timeout = 2)
+    @Select("SELECT * FROM DEV_FILE WHERE ID = #{id} FOR UPDATE")
+    DevFile lockPreparedCleanup(@Param("id") String id);
+
+    /**
+     * 统计文件记录数，包含已逻辑删除的记录
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    @Select("SELECT COUNT(*) FROM DEV_FILE WHERE ID = #{id}")
+    long countIncludingDeleted(@Param("id") String id);
+
+    /**
+     * 查询原文件的派生文件编号，包含已逻辑删除的记录
+     *
+     * @author xuyuxiang
+     * @date 2026/12/23 10:00
+     */
+    @Select("SELECT ID FROM DEV_FILE WHERE EXT_JSON LIKE CONCAT(CONCAT('%\"parentFileId\":\"', #{id}), '\"%') ORDER BY ID")
+    List<String> selectDerivedIds(@Param("id") String id);
 }

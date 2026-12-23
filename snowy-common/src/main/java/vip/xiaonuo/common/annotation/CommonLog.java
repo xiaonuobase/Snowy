@@ -29,4 +29,9 @@ public @interface CommonLog {
      * 日志的名称，例如:"修改菜单"
      */
     String value() default "未命名";
+
+    /**
+     * 不写入操作日志的参数属性，例如:"apiKey"
+     */
+    String[] ignoredProperties() default {};
 }
